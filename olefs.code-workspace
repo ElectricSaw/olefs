@@ -1,0 +1,38 @@
+{
+    "folders": [
+        {
+            "path": "."
+        }
+    ],
+    "settings": {
+        "go.testFlags": [
+            "-v"
+        ],
+        "go.testTimeout": "30s",
+        "go.lintTool": "golangci-lint",
+        "go.lintFlags": [
+            "--fast"
+        ],
+        "go.formatTool": "goimports",
+        "files.exclude": {
+            "**/.git": true,
+            "**/.DS_Store": true
+        },
+        "editor.formatOnSave": true,
+        "editor.codeActionsOnSave": {
+            "source.organizeImports": "explicit"
+        },
+        "[go]": {
+            "editor.defaultFormatter": "golang.go",
+            "editor.formatOnSave": true,
+            "editor.codeActionsOnSave": {
+                "source.organizeImports": "explicit"
+            }
+        }
+    },
+    "extensions": {
+        "recommendations": [
+            "golang.go"
+        ]
+    }
+}
