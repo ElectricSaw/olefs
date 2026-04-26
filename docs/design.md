@@ -186,27 +186,75 @@ FAT 섹터가 늘어나면 DIFAT 슬롯도 비례해서 추가/할당.
 > 1. **길이**가 짧은 쪽이 먼저
 > 2. 길이가 같으면 **UTF-16 code unit 의 대문자 변환** 후 사전순
 
-이 비교 함수는 `directory.go` 에 단독 함수 `compareName(a, b []uint16) int` 로 둔다.
-스펙의 case-folding 동작이 ASCII upper 와 다른 부분(예: 일부 매핑 없음)을 그대로 반영.
+**메모리 표현**: 자식 트리는 `github.com/ElectricSaw/rbtree v0.0.1`
+(패키지 `github.com/ElectricSaw/rbtree/rbtree`) 의 `*rbtree.Tree` 로 보관합니다.
+업스트림 v0.0.1 의 공개 API 는 다음과 같습니다:
 
-**메모리 표현**: 자식 트리는 `github.com/ElectricSaw/rbtree` 의 `*rbtree.Tree` 로 보관.
+```go
+type Color bool                              // red=true, black=false
+type Tree[K cmp.Ordered, V any] struct{ /* ... */ }
+type Node[K cmp.Ordered, V any] struct {
+    Key K; Value V; Color Color
+    Parent, Left, Right *Node[K, V]
+}
+func New[K cmp.Ordered, V any]() *Tree[K, V]
+func (t *Tree[K, V]) Insert(K, V)
+func (t *Tree[K, V]) Delete(K) bool
+func (t *Tree[K, V]) Search(K) *Node[K, V]
+func (t *Tree[K, V]) Root() *Node[K, V]
+func (t *Tree[K, V]) Size() int
+func (t *Tree[K, V]) InOrder(func(K, V))
+```
+
+#### 5.4.1 합성 키(synthetic key)
+
+라이브러리는 `cmp.Ordered` 키만 받기 때문에 CFB 의 길이-우선 + 대문자
+폴딩 비교를 직접 함수로 줄 수 없습니다. 대신 Go 의 자연스러운 문자열
+(byte 사전순) 비교가 그 규칙과 정확히 일치하도록 **합성 string 키**를
+만듭니다:
+
+```go
+// makeDirKey: 길이(2 byte BE) || foldedUTF16(name)(BE) 를 string 으로 묶음.
+// 결과:
+//   - 짧은 이름이 항상 우선 (길이 prefix)
+//   - 같은 길이면 폴딩된 UTF-16 code unit 의 lex 순
+func makeDirKey(name []uint16) string {
+    var b [2]byte
+    binary.BigEndian.PutUint16(b[:], uint16(len(name)))
+    out := make([]byte, 0, 2+2*len(name))
+    out = append(out, b[:]...)
+    for _, u := range foldUTF16(name) { // 스펙 §2.6.4 의 대문자 폴딩
+        out = append(out, byte(u>>8), byte(u))
+    }
+    return string(out)
+}
+
+func foldUTF16(in []uint16) []uint16 // 스펙이 명시한 case-folding 결과
+```
+
+따라서 storage 별 자식 트리의 정적 타입은:
+
+```go
+type dirTree = rbtree.Tree[string, *dirEntry]
+```
+
+#### 5.4.2 메모리 모델
 
 ```go
 type dirEntry struct {
     raw   [128]byte    // 직렬화된 원본 (round-trip 보존용)
-    id    uint32       // SID — Directory 배열에서의 인덱스
+    sid   uint32       // SID — Directory 배열에서의 인덱스
     name  []uint16
     typ   byte         // 0=unknown, 1=storage, 2=stream, 5=root
-    color rbtree.Color // 직렬화 시 ColorFlag 로 변환
+    color rbtree.Color // load/flush 시 ColorFlag 와 변환
     clsid [16]byte
     state uint32
     ctime, mtime uint64
     startSect sectorID
     streamSize uint64
 
-    // 메모리에서의 부모/자식 — 디스크의 left/right/child 와는 별개.
     parent   *dirEntry
-    children *rbtree.Tree // storage 인 경우만 비어있지 않음
+    children *dirTree // storage(또는 root) 인 경우만 비어있지 않음
 }
 
 type directory struct {
@@ -217,23 +265,43 @@ type directory struct {
     dirty   bool
 }
 
-func (d *directory) load() error            // 모든 entry 읽고 RB-Tree 재구성
-func (d *directory) flush() error           // RB-Tree → ChildID/Left/Right/Color 직렬화
+func (d *directory) load() error
+func (d *directory) flush() error
 func (d *directory) lookup(parent *dirEntry, name []uint16) *dirEntry
 func (d *directory) insert(parent *dirEntry, e *dirEntry)
 func (d *directory) remove(parent *dirEntry, e *dirEntry)
 ```
 
-**왜 직접 left/right 포인터로 안 하고 rbtree 라이브러리를 쓰는가**:
+#### 5.4.3 Round-trip 의미
 
-- 스펙은 자식 컬렉션이 **균형 RB-Tree** 임을 요구한다. 직접 구현하면 회전/색상
+스펙은 디스크 트리가 **유효한 RB-Tree** 임만 요구하지, 특정 회전 형태를
+요구하지 않습니다. 따라서:
+
+- **load**: 디스크의 ChildID → Left/Right 링크를 따라 in-order 순회로 자식들을
+  꺼낸 뒤, 새 `rbtree.Tree` 에 다시 `Insert` 합니다. 결과 트리의 **모양은
+  달라질 수 있어도** 의미적으로는 동일합니다 (semantic round-trip).
+- **flush**: 메모리 트리의 `Root()` 부터 DFS 로 SID 를 부여 (compact array
+  layout) 한 뒤, 각 노드의 `Color` / `Left` / `Right` 를 해당 dirEntry 의
+  ColorFlag / LeftSiblingID / RightSiblingID 로 직렬화합니다. 부모의
+  ChildID 는 자식 트리의 `Root()` SID 입니다. 잎(`nil`) 은 NOSTREAM
+  (`0xFFFFFFFF`) 으로 인코딩.
+
+#### 5.4.4 Color 변환
+
+| spec ColorFlag (1 byte) | rbtree `Color` |
+| ----------------------- | -------------- |
+| `0` (red)               | `true`         |
+| `1` (black)             | `false`        |
+
+즉 `colorByte = func(c Color) byte { if c { return 0 }; return 1 }`.
+
+#### 5.4.5 왜 라이브러리를 쓰는가
+
+- 스펙은 자식 컬렉션이 균형 RB-Tree 임을 요구. 직접 구현하면 회전/색상
   유지 로직을 처음부터 짜야 하고 버그 위험이 크다.
-- RB-Tree 의 회전·색상은 메모리 상에서만 일어나고, 직렬화 시점에
-  in-order traversal + 각 노드의 `color`/left/right SID 만 읽어내면 충분하다.
+- 회전·색상은 메모리 상에서만 일어나고, 직렬화 시점에는 in-order traversal
+  + 각 노드의 `Color`/`Left`/`Right` 만 보면 충분하다.
 - 즉 `rbtree.Tree` 의 노드를 디스크 표현으로 매핑하는 얇은 어댑터만 필요.
-
-`ElectricSaw/rbtree` 의 정확한 API 모양은 사용 직전에 확인 후 어댑터를
-이 문서에 추가합니다 (§9 후속 작업).
 
 ### 5.5 Stream (`stream.go`)
 
@@ -312,7 +380,9 @@ var (
 
 ## 9. 후속 작업 (이 문서 다음 단계)
 
-1. `github.com/ElectricSaw/rbtree` API 확인 후 어댑터 인터페이스 §5.4 에 추가.
+1. ~~`github.com/ElectricSaw/rbtree` API 확인 후 어댑터 인터페이스 §5.4 에 추가.~~
+   **완료** — v0.0.1 으로 의존성 추가 (`go.mod` 의 `require ... // indirect`
+   는 첫 import 가 들어오는 시점에 자동 promote 됨).
 2. `header.go` 부터 실제 구현 + 테스트 (현재 placeholder 제거).
 3. `sector.go` → `fat.go` → `directory.go` → `stream.go` → `minifat.go` 순서.
 4. README 와 `main.go` 의 데모를 새 API 에 맞춰 갱신.
